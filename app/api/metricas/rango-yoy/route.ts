@@ -19,8 +19,8 @@ async function metricsForRange(supabase: any, desdeISO: string, hastaISO: string
   const ingresos_extras = (dias || []).reduce((s: number, d: any) => s + Number(d.ingresos_complementarios || 0), 0);
   const ingresos_total = (dias || []).reduce((s: number, d: any) => s + Number(d.ingresos_total || 0), 0);
 
-  // Días sin datos cargados (antes de junio de 2025) no cuentan como
-  // disponibles: si no, la ocupación de 2025 salía a la mitad (feedback 21/11).
+  // Días sin datos cargados (antes de `historicoDesde`) no cuentan como
+  // disponibles: si no, la ocupación salía a la mitad (feedback 21/11).
   const inicio = historicoDesde && desdeISO < historicoDesde ? historicoDesde : desdeISO;
   const diasRango = Math.max(1, Math.round((new Date(hastaISO).getTime() - new Date(inicio).getTime())/86400000) + 1);
   const noches_disponibles = HABITACIONES.length * diasRango;
@@ -52,7 +52,7 @@ export async function GET(req: Request) {
   if (!desde || !hasta) return NextResponse.json({ error: "desde y hasta requeridos (YYYY-MM-DD)" }, { status: 400 });
 
   const supabase = createAdminClient();
-  // Histórico cargado desde junio de 2025 (feedback Juan 21/11)
+  // Desde cuándo hay datos cargados (lib/historico.ts, feedback Juan 21/11)
   const historicoDesde = await inicioHistorico(supabase);
   const actual = await metricsForRange(supabase, desde, hasta, historicoDesde);
 

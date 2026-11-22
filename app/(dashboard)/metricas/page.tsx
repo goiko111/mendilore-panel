@@ -150,10 +150,10 @@ export default async function MetricasPage({ searchParams }: { searchParams: Pro
   const totalIngresos = (metricasPeriodo ?? []).reduce((sum, m) => sum + Number(m.ingresos_dia ?? 0), 0);
   const totalAlojamiento = (metricasPeriodo ?? []).reduce((sum, m) => sum + alojamientoDe(m), 0);
   const totalNoches = (metricasPeriodo ?? []).reduce((sum, m) => sum + Number(m.habitaciones_ocupadas ?? 0), 0);
-  // Histórico cargado desde junio de 2025 (feedback Juan 21/11). Los días
-  // anteriores no tienen datos: no cuentan como días disponibles, o la
+  // Desde cuándo hay datos cargados (lib/historico.ts, feedback Juan 21/11).
+  // Los días anteriores no tienen datos: no cuentan como días disponibles, o la
   // ocupación de "Año anterior" salía al 32,6 % (713 noches ÷ 365 días) en vez
-  // del 55,5 % real de junio a diciembre.
+  // del 55,5 % real de junio a diciembre, cuando el histórico empezaba en junio de 2025.
   const historicoDesde = await inicioHistorico(supabase);
   const diasPeriodo = Math.max(1, (metricasPeriodo ?? []).filter((m) => !historicoDesde || String(m.fecha) >= historicoDesde).length);
   const occupancyMedia = Math.min(100, (totalNoches / (HABITACIONES_VALIDAS.length * diasPeriodo)) * 100);
@@ -173,8 +173,7 @@ export default async function MetricasPage({ searchParams }: { searchParams: Pro
     const sign = d > 0 ? "+" : "";
     return `${sign}${d.toFixed(1)}%`;
   }
-  // Histórico cargado desde junio de 2025: si el mismo periodo del año anterior
-  // empieza antes, la comparativa sale contra días vacíos (feedback Juan 21/11:
+  // Si el mismo periodo del año anterior empieza antes de los datos cargados, la comparativa sale contra días vacíos (feedback Juan 21/11:
   // "Año actual" daba +63 % porque 2025 no tiene enero a mayo). Sin comparativa
   // en ese caso, y aviso si el propio periodo empieza antes de los datos.
   const anteriorIncompleto = historicoDesde !== null && desdeYA < historicoDesde;
