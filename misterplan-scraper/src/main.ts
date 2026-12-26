@@ -157,7 +157,12 @@ async function main() {
       errors.push({ step: 'scrapePlanning', error: (err as Error).message });
     }
   } finally {
-    await browser.close().catch(() => null);
+    // Con la página atascada el cierre también puede colgarse, y todavía hay
+    // que mandar lo leído al panel.
+    await Promise.race([
+      browser.close().catch(() => null),
+      new Promise((r) => setTimeout(r, 10_000)),
+    ]);
   }
 
   // Construir payload

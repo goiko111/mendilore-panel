@@ -34,6 +34,8 @@ export interface ScrapeOptions {
   debugComplementarios?: boolean;
   /** Callback para guardar screenshots de debugging */
   saveScreenshot?: (name: string, buffer: Buffer) => Promise<void>;
+  /** Tiempo máximo por ficha y por cambio de ventana (por defecto, 45 s) */
+  limitePasoMs?: number;
   /** Callback tras cada mes procesado — persiste incremental antes de posible timeout */
   onMonthComplete?: (monthReservas: ReservaScraped[], monthIndex: number, totalMonths: number) => Promise<void>;
 }
@@ -188,77 +190,189 @@ async function navigateMonth(frame: Frame, direction: number): Promise<boolean> 
  * Además antes se devolvía true por el mero hecho de escribir en el input,
  * sin comprobar que el planning hubiera cambiado de mes.
  */
+type Rango = { desde: string; hasta: string };
+
 /**
- * Rejilla de la última ventana bien situada. Si tras pedir otra fecha la
- * rejilla sale idéntica, el planning no se ha movido: el 08/11 pidió el
- * 03/07/2026, siguió mostrando 18/06–09/07, se dio por buena porque estaba
- * "cerca" y nunca se leyó del 10 al 16 de julio; la reconciliación marcó
- * como anuladas 4 reservas reales de esos días.
+ * Lo que la rejilla enseñaba en la última ventana bien situada: un rango,
+ * `null` si estaba vacía, `undefined` si aún no se ha situado ninguna.
+ *
+ * Si tras pedir otra fecha la rejilla sale idéntica, puede que el planning no
+ * se haya movido: el 08/11 pidió el 03/07/2026, siguió mostrando 18/06–09/07,
+ * se dio por buena porque estaba "cerca" y nunca se leyó del 10 al 16 de
+ * julio; la reconciliación marcó como anuladas 4 reservas reales.
+ *
+ * Pero también sale idéntica cuando SÍ se ha movido y las dos ventanas tienen
+ * a la vista la misma y única reserva, o ninguna. Pasa en fechas lejanas, y
+ * por eso la nocturna no reconciliaba nunca (26/12). Para distinguirlo se va
+ * a otra ventana y se vuelve: ver goToFecha().
  */
-let rangoAnterior: { desde: string; hasta: string } | null = null;
+let rangoAnterior: Rango | null | undefined;
 
-async function goToFecha(frame: Frame, iso: string): Promise<boolean> {
-  const [yyyy, mm, dd] = iso.split('-');
-  const objetivo = `${dd}/${mm}/${yyyy}`;
+/** Ventanas ya verificadas en esta pasada que tenían algo pintado. */
+let ventanasBuenas: Array<{ iso: string; rango: Rango }> = [];
 
-  for (let intento = 1; intento <= 3; intento++) {
-    const res = await frame.evaluate((target: string) => {
-      const inputs = Array.from(document.querySelectorAll('input')) as HTMLInputElement[];
-      const dateInput = inputs.find(
-        (i) => i.offsetParent !== null && /^\d{2}\/\d{2}\/\d{4}$/.test(i.value),
-      );
-      if (!dateInput) return { ok: false, reason: 'no visible date input' };
-      dateInput.value = target;
-      dateInput.dispatchEvent(new Event('input', { bubbles: true }));
-      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
-      const w: any = window;
-      if (w.jQuery) {
-        try { w.jQuery(dateInput).trigger('change'); w.jQuery(dateInput).change(); } catch {}
-      }
-      dateInput.blur();
-      return { ok: true };
-    }, objetivo);
+/**
+ * Olvida lo visto en una pasada anterior y apunta lo que el planning enseña al
+ * abrirse, para que la primera ventana tampoco se dé por buena sin moverse.
+ */
+export async function reiniciarNavegacion(frame: Frame): Promise<void> {
+  ventanasBuenas = [];
+  rangoAnterior = (await rangoVisible(frame)) ?? undefined;
+}
 
-    if (!(res as any)?.ok) {
-      log.warning(`goToFecha ${objetivo}: ${(res as any)?.reason}`);
-      return false;
-    }
+const mismoRango = (a: Rango | null | undefined, b: Rango | null | undefined): boolean =>
+  a === b || (!!a && !!b && a.desde === b.desde && a.hasta === b.hasta);
 
-    await new Promise((r) => setTimeout(r, 1500 * intento));
+/**
+ * La rejilla enseña desde el día anterior al pedido hasta 22 días después
+ * (medido en los registros del 25 y 26/12). Con el tope en 20 días, una
+ * ventana cuya única reserva cayera al final se rechazaba estando bien.
+ */
+const ANCHO_VENTANA_DIAS = 24;
 
-    // Doble comprobación: el input dice la fecha pedida Y la rejilla está
-    // pintada en torno a ella.
-    //
-    // No basta con exigir que la ventana CONTENGA la fecha objetivo: el rango
-    // se deduce de las reservas pintadas, y si no hay ninguna reservada ese
-    // día concreto el planning está bien situado pero la comprobación falla.
-    // Eso nos hizo saltarnos tres ventanas de temporada baja.
-    const verif = await frame.evaluate(() => {
-      const inputs = Array.from(document.querySelectorAll('input')) as HTMLInputElement[];
-      const di = inputs.find(
-        (i) => i.offsetParent !== null && /^\d{2}\/\d{2}\/\d{4}$/.test(i.value),
-      );
-      return di ? di.value : null;
-    });
-    const rango = await rangoVisible(frame);
-    const cerca =
-      !rango ||
-      (Math.abs(Date.parse(rango.desde) - Date.parse(iso)) < 20 * 864e5 &&
-        Date.parse(rango.hasta) >= Date.parse(iso) - 20 * 864e5);
-    const repetida =
-      !!rango && !!rangoAnterior && rango.desde === rangoAnterior.desde && rango.hasta === rangoAnterior.hasta;
-    if (verif === objetivo && cerca && !repetida) {
-      rangoAnterior = rango;
-      log.info(
-        `Planning en ${objetivo}${rango ? ` · ventana ${rango.desde}..${rango.hasta}` : ' · sin reservas'} (intento ${intento})`,
-      );
-      return true;
-    }
-    log.warning(
-      `goToFecha ${objetivo}: input=${verif ?? '?'} rejilla=${rango ? rango.desde + '..' + rango.hasta : 'vacía'}` +
-        `${repetida ? ' — igual que la ventana anterior, el planning no se ha movido' : ''} (intento ${intento})`,
+function estaCerca(rango: Rango | null, iso: string): boolean {
+  if (!rango) return true;
+  const margen = ANCHO_VENTANA_DIAS * 864e5;
+  return (
+    Math.abs(Date.parse(rango.desde) - Date.parse(iso)) < margen &&
+    Date.parse(rango.hasta) >= Date.parse(iso) - margen
+  );
+}
+
+const enFormatoPlanning = (iso: string): string => iso.split('-').reverse().join('/');
+
+/** Escribe la fecha en el selector del planning, espera y lee lo que hay pintado. */
+async function pedirFecha(
+  frame: Frame,
+  objetivo: string,
+  esperaMs: number,
+): Promise<{ input: string | null; rango: Rango | null } | null> {
+  const res = await frame.evaluate((target: string) => {
+    const inputs = Array.from(document.querySelectorAll('input')) as HTMLInputElement[];
+    const dateInput = inputs.find(
+      (i) => i.offsetParent !== null && /^\d{2}\/\d{2}\/\d{4}$/.test(i.value),
     );
+    if (!dateInput) return { ok: false, reason: 'no visible date input' };
+    dateInput.value = target;
+    dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+    dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+    const w: any = window;
+    if (w.jQuery) {
+      try { w.jQuery(dateInput).trigger('change'); w.jQuery(dateInput).change(); } catch {}
+    }
+    dateInput.blur();
+    return { ok: true };
+  }, objetivo);
+
+  if (!(res as any)?.ok) {
+    log.warning(`goToFecha ${objetivo}: ${(res as any)?.reason}`);
+    return null;
   }
+
+  await new Promise((r) => setTimeout(r, esperaMs));
+
+  const input = await frame.evaluate(() => {
+    const inputs = Array.from(document.querySelectorAll('input')) as HTMLInputElement[];
+    const di = inputs.find(
+      (i) => i.offsetParent !== null && /^\d{2}\/\d{2}\/\d{4}$/.test(i.value),
+    );
+    return di ? di.value : null;
+  });
+  return { input, rango: await rangoVisible(frame) };
+}
+
+/**
+ * Lleva el planning a otra ventana ya conocida y comprueba que CAMBIA.
+ * Después, si al volver a pedir la fecha buena la rejilla cambia otra vez, es
+ * seguro que el planning se ha movido, aunque enseñe lo mismo que antes.
+ */
+async function irAPivote(
+  frame: Frame,
+  iso: string,
+  actual: Rango | null,
+  esperaMs: number,
+): Promise<boolean> {
+  let pivotes = ventanasBuenas
+    .filter((v) => !mismoRango(v.rango, actual))
+    .slice(-2)
+    .reverse()
+    .map((v) => v.iso);
+  // Si aún no se conoce ninguna, sirven cuatro semanas antes o después: no
+  // comparten días con la que se pide. Pueden salir vacías, y eso también es un
+  // cambio siempre que ahora mismo haya algo pintado.
+  if (pivotes.length === 0) {
+    pivotes = [28, -28].map((dias) => new Date(Date.parse(iso) + dias * 864e5).toISOString().slice(0, 10));
+  }
+  for (const pivote of pivotes) {
+    for (let intento = 1; intento <= 2; intento++) {
+      const objetivo = enFormatoPlanning(pivote);
+      const visto = await pedirFecha(frame, objetivo, esperaMs * intento);
+      if (!visto) return false;
+      if (
+        visto.input === objetivo &&
+        !mismoRango(visto.rango, actual) &&
+        estaCerca(visto.rango, pivote)
+      ) {
+        rangoAnterior = visto.rango;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Sitúa el planning en una fecha y VERIFICA que se ha movido.
+ *
+ * Condiciones: el selector dice la fecha pedida, lo pintado está en torno a
+ * ella y la rejilla ha cambiado respecto a lo último que se vio.
+ *
+ * No basta con exigir que la ventana CONTENGA la fecha: el rango se deduce de
+ * las reservas pintadas, y si ese día no hay ninguna el planning está bien
+ * situado pero la comprobación falla.
+ */
+export async function goToFecha(frame: Frame, iso: string, esperaMs = 1500): Promise<boolean> {
+  const objetivo = enFormatoPlanning(iso);
+
+  // Segunda ronda solo si en la primera la rejilla no ha cambiado y se ha
+  // podido demostrar, yendo a otra ventana, que el planning responde.
+  for (let ronda = 1; ronda <= 2; ronda++) {
+    let sinCambio = false;
+    let rango: Rango | null = null;
+
+    for (let intento = 1; intento <= 3; intento++) {
+      const visto = await pedirFecha(frame, objetivo, esperaMs * intento);
+      if (!visto) return false;
+      rango = visto.rango;
+      const bienSituado = visto.input === objetivo && estaCerca(rango, iso);
+      sinCambio = bienSituado && mismoRango(rango, rangoAnterior);
+
+      if (bienSituado && !sinCambio) {
+        rangoAnterior = rango;
+        if (rango) ventanasBuenas.push({ iso, rango });
+        log.info(
+          `Planning en ${objetivo}${rango ? ` · ventana ${rango.desde}..${rango.hasta}` : ' · sin reservas'} ` +
+            `(intento ${intento}${ronda > 1 ? ', comprobado yendo a otra fecha y volviendo' : ''})`,
+        );
+        return true;
+      }
+      const detalle = `input=${visto.input ?? '?'} rejilla=${rango ? rango.desde + '..' + rango.hasta : 'vacía'}`;
+      if (sinCambio) {
+        log.info(`goToFecha ${objetivo}: ${detalle} — igual que la ventana anterior (intento ${intento})`);
+        // Un reintento por si solo iba lento; insistir más no aclara nada.
+        if (intento === 2) break;
+      } else {
+        log.warning(`goToFecha ${objetivo}: ${detalle} (intento ${intento})`);
+      }
+    }
+
+    if (!sinCambio || ronda === 2) break;
+    if (!(await irAPivote(frame, iso, rango, esperaMs))) {
+      log.warning(`goToFecha ${objetivo}: el planning tampoco cambia al pedir otra fecha`);
+      break;
+    }
+  }
+  log.warning(`goToFecha ${objetivo}: no se ha podido demostrar que el planning se haya movido`);
   return false;
 }
 
@@ -272,7 +386,7 @@ async function goToFecha(frame: Frame, iso: string): Promise<boolean> {
  * de julio de 2026 no entró en ninguna pasada, y seguía en la base con el
  * dato obsoleto de julio. Por eso ahora se recorre por quincenas.
  */
-async function rangoVisible(frame: Frame): Promise<{ desde: string; hasta: string } | null> {
+async function rangoVisible(frame: Frame): Promise<Rango | null> {
   const r = await frame
     .evaluate(() => {
       const fechas = Array.from(document.querySelectorAll('div.reserva'))
@@ -622,6 +736,33 @@ async function closeModal(frame: Frame): Promise<void> {
   log.warning('closeModal: la ficha no se cerró por el botón; forzado por jQuery');
 }
 
+/** El navegador no ha contestado a tiempo: la página está atascada. */
+class PaginaAtascada extends Error {}
+
+/**
+ * Corta una espera que no termina. El presupuesto de tiempo solo se mira entre
+ * ficha y ficha: el 16/12 una se quedó colgada 18 minutos, se comió el margen
+ * del cierre limpio y el run murió como TIMED-OUT sin decir en qué reserva.
+ *
+ * No cancela lo que hubiera en marcha, así que después de un corte NO se debe
+ * seguir usando la página: una pulsación pendiente podría entrar en otra ficha.
+ */
+async function conLimite<T>(trabajo: Promise<T>, ms: number, que: string): Promise<T> {
+  let reloj: NodeJS.Timeout | undefined;
+  const limite = new Promise<never>((_, rechazar) => {
+    reloj = setTimeout(
+      () => rechazar(new PaginaAtascada(`${que}: sin respuesta en ${Math.round(ms / 1000)} s`)),
+      ms,
+    );
+  });
+  trabajo.catch(() => null); // si falla después del corte, que no tumbe el proceso
+  try {
+    return await Promise.race([trabajo, limite]);
+  } finally {
+    clearTimeout(reloj);
+  }
+}
+
 export async function scrapePlanning(
   page: Page,
   options: ScrapeOptions
@@ -664,7 +805,7 @@ export async function scrapePlanning(
   const intentos = new Map<string, number>();
   const fallidas = new Map<string, { fecha_inicio: string; fecha_fin: string }>();
   let ventanasSaltadas = 0;
-  rangoAnterior = null;
+  await reiniciarNavegacion(frame);
 
   // PRESUPUESTO DE TIEMPO — el sync horario tenía timeout de 300s y TODAS las
   // ejecuciones morían como TIMED-OUT. Ahora paramos limpiamente antes del
@@ -679,6 +820,10 @@ export async function scrapePlanning(
   let ventanasSeguidasRotas = 0;
   let modalRoto = false;
   let cortadoPorTiempo = false;
+  /** El navegador dejó de contestar: se guarda lo leído y no se sigue. */
+  let atascada = false;
+  // Por debajo de RESERVA_MARGEN_MS, para que siempre dé tiempo a cerrar bien.
+  const LIMITE_PASO_MS = options.limitePasoMs ?? 45_000;
   const tiempoAgotado = () =>
     timeoutAt !== null && Date.now() > timeoutAt - RESERVA_MARGEN_MS;
 
@@ -693,8 +838,17 @@ export async function scrapePlanning(
     log.info(`-- Ventana ${m + 1}/${totalMonths} (desde ${etiquetaMes}) --`);
     const reservasBeforeMonth = reservas.length;
 
-    frame = await getMainFrame(page);
-    const enMes = await goToFecha(frame, etiquetaMes);
+    let enMes = false;
+    try {
+      frame = await conLimite(getMainFrame(page), LIMITE_PASO_MS, `Planning en ${etiquetaMes}`);
+      enMes = await conLimite(goToFecha(frame, etiquetaMes), LIMITE_PASO_MS, `Planning en ${etiquetaMes}`);
+    } catch (err) {
+      if (!(err instanceof PaginaAtascada)) throw err;
+      atascada = true;
+      log.error(`PAGINA_ATASCADA: ${err.message}. Se guarda lo leído y se termina la pasada.`);
+      errors.push({ step: 'goToFecha', error: err.message, reservaIndex: m });
+      break;
+    }
     if (!enMes) {
       errors.push({ step: 'goToFecha', error: `no se pudo situar el planning en ${etiquetaMes}`, reservaIndex: m });
       log.warning(`Saltando ${etiquetaMes}: navegación no verificada`);
@@ -728,12 +882,22 @@ export async function scrapePlanning(
       let modalFrame: Frame | null = null;
       const ref = refs[i];
       intentos.set(ref.idReserva, (intentos.get(ref.idReserva) ?? 0) + 1);
-      const marcarFallida = () =>
+      const marcarFallida = (motivo: string) => {
         fallidas.set(ref.idReserva, { fecha_inicio: ref.fechaInicio, fecha_fin: ref.fechaFin });
+        log.warning(
+          `Ficha sin leer · reserva ${ref.idReserva} (${ref.fechaInicio}..${ref.fechaFin}), ` +
+            `intento ${intentos.get(ref.idReserva)}: ${motivo}`,
+        );
+      };
       try {
-        modalFrame = await openReservaModal(frame, ref, options.debug);
+        const limiteFicha = Date.now() + LIMITE_PASO_MS;
+        modalFrame = await conLimite(
+          openReservaModal(frame, ref, options.debug),
+          LIMITE_PASO_MS,
+          `Abrir la reserva ${ref.idReserva}`,
+        );
         if (!modalFrame) {
-          marcarFallida();
+          marcarFallida('la ficha no se abrió');
           errors.push({ step: 'openModal', error: 'modal not visible', reservaIndex: i });
           fallosModalSeguidos++;
           // Si ninguna ficha abre, MisterPlan ha cambiado el planning. Seguir
@@ -761,27 +925,43 @@ export async function scrapePlanning(
 
         fallosModalSeguidos = 0;
         ventanasSeguidasRotas = 0;
-        const parsed = await parseModalReserva(modalFrame, {
-          debugComplementarios: options.debugComplementarios === true,
-        });
+        const parsed = await conLimite(
+          parseModalReserva(modalFrame, {
+            debugComplementarios: options.debugComplementarios === true,
+          }),
+          Math.max(1000, limiteFicha - Date.now()),
+          `Leer la reserva ${ref.idReserva}`,
+        );
         if (parsed && parsed.length > 0) {
           reservas.push(...parsed);
           exitosas.add(ref.idReserva);
           fallidas.delete(ref.idReserva);
         } else {
-          marcarFallida();
+          marcarFallida('la ficha se abrió pero no se pudo interpretar');
           errors.push({ step: 'parseModal', error: 'parse returned null', reservaIndex: i });
         }
       } catch (err) {
-        marcarFallida();
+        marcarFallida((err as Error).message);
+        if (err instanceof PaginaAtascada) atascada = true;
         errors.push({
           step: 'iterateReserva',
           error: (err as Error).message,
           reservaIndex: i,
         });
       } finally {
-        await closeModal(modalFrame ?? frame);
-        await new Promise((r) => setTimeout(r, 300));
+        if (!atascada) {
+          try {
+            await conLimite(closeModal(modalFrame ?? frame), 20_000, `Cerrar la reserva ${ref.idReserva}`);
+            await new Promise((r) => setTimeout(r, 300));
+          } catch (err) {
+            atascada = true;
+            log.warning((err as Error).message);
+          }
+        }
+      }
+      if (atascada) {
+        log.error('PAGINA_ATASCADA: se guarda lo leído y se termina la pasada.');
+        break;
       }
     }
 
@@ -802,7 +982,7 @@ export async function scrapePlanning(
       log.error('Abortando el resto de ventanas: el planning no abre fichas.');
       break;
     }
-    if (cortadoPorTiempo) break;
+    if (cortadoPorTiempo || atascada) break;
     // Ya no se avanza de forma relativa: la próxima iteración se sitúa sola
     // en su ventana objetivo con goToFecha().
   }
@@ -813,7 +993,7 @@ export async function scrapePlanning(
     dedup.set(`${r.id_reserva}|${r.habitacion}`, r);
   }
 
-  const completa = !cortadoPorTiempo && !modalRoto && ventanasSaltadas === 0;
+  const completa = !cortadoPorTiempo && !atascada && !modalRoto && ventanasSaltadas === 0;
   if (fallidas.size > 0) {
     log.warning(`Reservas vistas en el planning que no se pudieron leer: ${fallidas.size}`);
   }

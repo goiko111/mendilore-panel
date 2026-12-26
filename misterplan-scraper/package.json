@@ -8,6 +8,7 @@
     "start": "node --experimental-specifier-resolution=node dist/main.js",
     "build": "tsc",
     "test": "node --test dist/utils.test.js",
+    "test:planning": "tsc src/scrape-planning.test.ts --outDir dist --rootDir src --target ES2022 --module ESNext --moduleResolution node --esModuleInterop --skipLibCheck --lib ES2022,DOM,DOM.Iterable --strict && node --test --test-force-exit dist/scrape-planning.test.js",
     "lint": "eslint src --ext .ts"
   },
   "dependencies": {
